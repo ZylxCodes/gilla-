@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GILLA 3D — Webcam Head-Look & Hand Tracking</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Segoe UI', sans-serif; }
+    body { background: #111; overflow: hidden; color: white; }
+    #hud {
+      position: absolute; top: 14px; left: 14px; z-index: 30;
+      background: rgba(15, 18, 24, 0.88); backdrop-filter: blur(8px);
+      padding: 15px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);
+      width: 315px; display: flex; flex-direction: column; gap: 9px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+    }
+    button, input {
+      padding: 9px 12px; border-radius: 7px; border: none; font-size: 13px;
+    }
+    button { background: #c6ff00; color: #111; font-weight: bold; cursor: pointer; transition: 0.15s; }
+    button:hover { background: #b2ff59; }
+    .row { display: flex; gap: 6px; }
+    .row button, .row input { flex: 1; }
+    #offlineBtn { background: #ff9100; color: #111; }
+    #monsterBtn { background: #ff1744; color: white; }
+    #status { font-size: 12px; color: #fff59d; line-height: 1.4; }
+    #loot { font-size: 13px; font-weight: bold; color: #00e5ff; }
+    #camBox {
+      position: absolute; bottom: 14px; right: 14px; z-index: 30;
+      width: 240px; height: 150px; border-radius: 10px; overflow: hidden;
+      border: 2px solid #c6ff00; background: #000; display: none;
+    }
+    #camVideo, #camOverlay {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+      object-fit: cover; transform: scaleX(-1);
+    }
+  </style>
+  <script src="https://cloudflare.com"></script>
+</head>
+<body>
+
+  <div id="hud">
+    <strong style="font-size:15px;">🦍 GILLA 3D — The Base</strong>
+    <button id="camBtn" type="button">📷 Enable Webcam Head-Look & Hands</button>
+    <div id="status">Turn head to look around • Wave hands to run • Press C to center view</div>
+    <div id="loot">Keycards & Gems Collected: 0 / 5</div>
+
+    <button id="offlineBtn" type="button">👁️ Play Offline (Mannequin Monster)</button>
+
+    <div class="row">
+      <button id="gillaBtn" type="button">🦍 Gilla</button>
+      <button id="monsterBtn" type="button">👤 Monster</button>
+    </div>
+
+    <div class="row">
+      <button id="createRoomBtn" type="button">Create Room</button>
+      <input type="text" id="joinInput" placeholder="4-Digit Code" maxlength="4" />
+      <button id="joinRoomBtn" type="button">Join</button>
+    </div>
+    <div id="roomDisplay" style="font-weight:bold; color:#c6ff00; font-size:13px;"></div>
+  </div>
+
+  <div id="camBox">
+    <video id="camVideo" autoplay playsinline muted></video>
+    <canvas id="camOverlay" width="160" height="120"></canvas>
+  </div>
+
+  <script>
+    window.addEventListener('DOMContentLoaded', function() {
+      const statusEl = document.getElementById('status');
+      const lootEl = document.getElementById('loot');
+      const roomDisplay = document.getElementById('roomDisplay');
+
+      // --- 1. PROCEDURAL TEXTURES ---
+      function makeConcreteTexture(baseHex, noiseAmt) {
+        const c = document.createElement('canvas');
+        c.width = 256; c.height = 256;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = baseHex;
+        ctx.fillRect(0, 0, 256, 256);
+        for (let i = 0; i < 4000; i++) {
+          const v = Math.random() > 0.5 ? 255 : 0;
+          ctx.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',' + noiseAmt + ')';
+          ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(4, 4);
+        return tex;
+      }
+
+      function makeHazardTexture() {
+        const c = document.createElement('canvas');
+        c.width = 256; c.height = 64;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fbc02d';
+        ctx.fillRect(0, 0, 256, 64);
+        ctx.fillStyle = '#1a1a1a';
+        for (let x = -64; x < 320; x += 48) {
+          ctx.beginPath();
+          ctx.moveTo(x, 0); ctx.lineTo(x + 24, 0);
+          ctx.lineTo(x - 16, 64); ctx.lineTo(x - 40, 64);
+          ctx.closePath(); ctx.fill();
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(3, 1);
+        return tex;
+      }
+
+      // --- 2. THREE.JS BRIGHT FLUORESCENT FACILITY ---
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xd8dcd6);
+      scene.fog = new THREE.Fog(0xd8dcd6, 12, 55);
+
+      const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      document.body.appendChild(renderer.domElement);
+
+      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x8d9289, 1.15);
+      scene.add(hemiLight);
+
+      const dirLight = new THREE.DirectionalLight(0xfffde7, 0.75);
+      dirLight.position.set(10, 18, 12);
+      dirLight.castShadow = true;
+      scene.add(dirLight);
+
+      const wallMat = new THREE.MeshStandardMaterial({ map: makeConcreteTexture('#c8ccc2', 0.045), roughness: 0.85 });
+      const floorMat = new THREE.MeshStandardMaterial({ map: makeConcreteTexture('#9fa49b', 0.06), roughness: 0.75 });
+      const ceilingMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.9 });
+      const hazardMat = new THREE.MeshStandardMaterial({ map: makeHazardTexture(), roughness: 0.5 });
+      const metalMat = new THREE.MeshStandardMaterial({ color: 0x26292e, metalness: 0.6, roughness: 0.4 });
+      const woodMat = new THREE.MeshStandardMaterial({ color: 0x6d4c41, roughness: 0.7 });
+      const pipeMat = new THREE.MeshStandardMaterial({ color: 0x283593, metalness: 0.4, roughness: 0.4 });
+
+      const collidables = [];
+      function addBox(w, h, d, x, y, z, mat, solid) {
+        if (solid === undefined) solid = true;
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+        mesh.position.set(x, y, z);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        scene.add(mesh);
+        if (solid) {
+          mesh.updateMatrixWorld();
+          collidables.push(new THREE.Box3().setFromObject(mesh));
+        }
+        return mesh;
+      }
+
+      addBox(60, 1, 60, 0, -0.5, 0, floorMat, true);
+      addBox(60, 1, 60, 0, 7.5, 0, ceilingMat, true);
+      addBox(60, 8, 1, 0, 4, -28, wallMat, true);
+      addBox(60, 8, 1, 0, 4, 28, wallMat, true);
+      addBox(1, 8, 60, -28, 4, 0, wallMat, true);
+      addBox(1, 8, 60, 28, 4, 0, wallMat, true);
+
+      // Glowing Ceiling Panels
+      const panelGeo = new THREE.PlaneGeometry(2.6, 1.4);
+      const panelMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      for (let z = -20; z <= 20; z += 10) {
+        for (let x = -12; x <= 12; x += 12) {
+          const panel = new THREE.Mesh(panelGeo, panelMat);
+          panel.rotation.x = Math.PI / 2;
+          panel.position.set(x, 6.98, z);
+          scene.add(panel);
+        }
+      }
+
+      // Hazard Doorway Header & Wall Scanner
+      addBox(10, 7, 1.2, -11, 3.5, -6, wallMat);
+      addBox(10, 7, 1.2, 11, 3.5, -6, wallMat);
+      addBox(12, 2.2, 1.2, 0, 5.9, -6, wallMat);
+      addBox(12, 0.55, 1.3, 0, 4.9, -6, hazardMat);
+
+      addBox(0.35, 0.55, 0.15, 6.3, 1.6, -5.35, new THREE.MeshStandardMaterial({
+        color: 0xd50000, emissive: 0x880000
+      }), false);
+
+      const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 24, 16), pipeMat);
+      pipe.rotation.z = Math.PI / 2;
+      pipe.position.set(-8, 6.2, -5.1);
+      scene.add(pipe);
+
+      addBox(3.5, 4.2, 1.4, -9, 2.1, -14, metalMat);
+      addBox(3.5, 4.2, 1.4, 9, 2.1, -14, metalMat);
+      addBox(3.2, 1.1, 1.6, 10, 0.55, 4, woodMat);
+      addBox(2.4, 1.5, 1.2, -11, 0.75, 6, woodMat);
+
+      // Collectible Keycards & Gems
+      const lootItems = [];
+      const lootSpots = Array.of(
+        Array.of(-9, 2.4, -14),
+        Array.of(10, 1.4, 4),
+        Array.of(0, 1.2, -18),
+        Array.of(14, 1.2, -10),
+        Array.of(-14, 1.2, 2)
+      );
+      for (let idx = 0; idx < lootSpots.length; idx++) {
+        const p = lootSpots[idx];
+        const isCard = idx % 2 === 0;
+        const mesh = new THREE.Mesh(
+          isCard ? new THREE.BoxGeometry(0.55, 0.35, 0.06) : new THREE.OctahedronGeometry(0.35),
+          new THREE.MeshStandardMaterial({
+            color: isCard ? 0xff6d00 : 0x00e5ff,
+            emissive: isCard ? 0x662200 : 0x004466
+          })
+        );
+        mesh.position.set(p[0], p[1], p[2]);
+        scene.add(mesh);
+        lootItems.push({ mesh: mesh, collected: false });
+      }
+
+      // --- 3. 3D LIME-YELLOW GORILLA HANDS ---
+      function createGillaHand(isLeft) {
+        const group = new THREE.Group();
+        const furMat = new THREE.MeshStandardMaterial({ color: 0xc0ca33, roughness: 0.65 });
+        const skinMat = new THREE.MeshStandardMaterial({ color: 0x9e9d24, roughness: 0.5 });
+
+        const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.65, 16), furMat);
+        arm.rotation.x = Math.PI / 2;
+        arm.position.z = 0.35;
+        group.add(arm);
+
+        const palm = new THREE.Mesh(new THREE.SphereGeometry(0.15, 16, 16), furMat);
+        palm.scale.set(1.1, 0.7, 1.2);
+        group.add(palm);
+
+        for (let i = -1; i <= 1; i++) {
+          const finger = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.038, 0.18, 12), skinMat);
+          finger.rotation.x = Math.PI / 2.3;
+          finger.position.set(i * 0.065, -0.02, -0.16);
+          group.add(finger);
+        }
+
